@@ -2054,26 +2054,15 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
     device const block_iq2_xxs * x = (device const block_iq2_xxs *) (src0 + offset0);
     device const float         * y = (device const float         *) (src1 + offset1);
 
-    float yl[32];
+    float4 yl[8];
     float sumf[nr0]={0.f};
-
-    threadgroup uint64_t * svalues = (threadgroup uint64_t *)(shmem);
-    threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 256);
-    {
-        int nval = 4;
-        int pos  = (32*sgitg + tiisg)*nval;
-        for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2xxs_grid[pos + i];
-        nval = 2;
-        pos  = (32*sgitg + tiisg)*nval;
-        for (int i = 0; i < nval; ++i) ssigns[pos+i] = ksigns_iq2xs[pos+i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     device const float * y4 = y + 32 * ix;
 
     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
-        for (short i = 0; i < 32; ++i) {
-            yl[i] = y4[i];
+        device const float4 * y4v = (device const float4 *) y4;
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            yl[i] = y4v[i];
         }
 
         const int ibl = ib32 / (QK_K / 32);
@@ -2085,17 +2074,28 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
 
         for (short row = row0; row < row1; row++) {
             const float db = dh[0];
-            device const uint8_t * aux8 = (device const uint8_t *)q2;
-            const uint32_t aux32 = q2[2] | (q2[3] << 16);
+            const uint32_t q_lo  = q2[0] | ((uint32_t) q2[1] << 16);
+            const uint32_t aux32 = q2[2] | ((uint32_t) q2[3] << 16);
             const float d = db * (0.5f + (aux32 >> 28));
 
-            float sum = 0;
-            for (short l = 0; l < 4; ++l) {
-                const threadgroup uint8_t * grid = (const threadgroup uint8_t *)(svalues + aux8[l]);
-                const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
-                for (short j = 0; j < 8; ++j) {
-                    sum += yl[8*l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
-                }
+            float sum = 0.0f;
+            FOR_UNROLL (short l = 0; l < 4; ++l) {
+                const uint64_t g = iq2xxs_grid[(q_lo >> (8*l)) & 0xffu];
+                const uint32_t g0 = (uint32_t) g;
+                const uint32_t g1 = (uint32_t) (g >> 32);
+                const uint32_t s7 = (aux32 >> (7*l)) & 127u;
+                const uint32_t signs = s7 | ((popcount(s7) & 1u) << 7);
+
+                const float4 v0 = yl[2*l + 0];
+                const float4 v1 = yl[2*l + 1];
+                sum += ((signs & 0x01u) ? -v0[0] : v0[0]) * (float) ( g0        & 0xffu)
+                     + ((signs & 0x02u) ? -v0[1] : v0[1]) * (float) ((g0 >>  8) & 0xffu)
+                     + ((signs & 0x04u) ? -v0[2] : v0[2]) * (float) ((g0 >> 16) & 0xffu)
+                     + ((signs & 0x08u) ? -v0[3] : v0[3]) * (float) ( g0 >> 24         )
+                     + ((signs & 0x10u) ? -v1[0] : v1[0]) * (float) ( g1        & 0xffu)
+                     + ((signs & 0x20u) ? -v1[1] : v1[1]) * (float) ((g1 >>  8) & 0xffu)
+                     + ((signs & 0x40u) ? -v1[2] : v1[2]) * (float) ((g1 >> 16) & 0xffu)
+                     + ((signs & 0x80u) ? -v1[3] : v1[3]) * (float) ( g1 >> 24         );
             }
             sumf[row] += d * sum;
 
@@ -2186,26 +2186,15 @@ void kernel_mul_mv_iq2_xs_f32_impl(
     device const block_iq2_xs * x = (device const block_iq2_xs *) (src0 + offset0);
     device const float        * y = (device const float        *) (src1 + offset1);
 
-    float yl[32];
+    float4 yl[8];
     float sumf[nr0]={0.f};
-
-    threadgroup uint64_t * svalues = (threadgroup uint64_t *)(shmem);
-    threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 512);
-    {
-        int nval = 8;
-        int pos  = (32*sgitg + tiisg)*nval;
-        for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2xs_grid[pos + i];
-        nval = 2;
-        pos  = (32*sgitg + tiisg)*nval;
-        for (int i = 0; i < nval; ++i) ssigns[pos+i] = ksigns_iq2xs[pos+i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     device const float * y4 = y + 32 * ix;
 
     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
-        for (short i = 0; i < 32; ++i) {
-            yl[i] = y4[i];
+        device const float4 * y4v = (device const float4 *) y4;
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            yl[i] = y4v[i];
         }
 
         const int ibl = ib32 / (QK_K / 32);
@@ -2218,25 +2207,48 @@ void kernel_mul_mv_iq2_xs_f32_impl(
 
         for (short row = row0; row < row1; row++) {
             const float db = dh[0];
-            const uint8_t ls1 = sc[0] & 0xf;
-            const uint8_t ls2 = sc[0] >>  4;
-            const float d1 = db * (0.5f + ls1);
-            const float d2 = db * (0.5f + ls2);
+            const uint8_t sc0 = sc[0];
+            const float d1 = db * (0.5f + (sc0 & 0xf));
+            const float d2 = db * (0.5f + (sc0 >>  4));
 
-            float sum1 = 0, sum2 = 0;
-            for (short l = 0; l < 2; ++l) {
-                const threadgroup uint8_t * grid = (const threadgroup uint8_t *)(svalues + (q2[l] & 511));
-                const uint8_t signs = ssigns[(q2[l] >> 9)];
-                for (short j = 0; j < 8; ++j) {
-                    sum1 += yl[8*l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
-                }
+            float sum1 = 0.0f, sum2 = 0.0f;
+            FOR_UNROLL (short l = 0; l < 2; ++l) {
+                const uint32_t ql = q2[l];
+                const uint64_t g = iq2xs_grid[ql & 511u];
+                const uint32_t g0 = (uint32_t) g;
+                const uint32_t g1 = (uint32_t) (g >> 32);
+                const uint32_t s7 = ql >> 9;
+                const uint32_t signs = s7 | ((popcount(s7) & 1u) << 7);
+
+                const float4 v0 = yl[2*l + 0];
+                const float4 v1 = yl[2*l + 1];
+                sum1 += ((signs & 0x01u) ? -v0[0] : v0[0]) * (float) ( g0        & 0xffu)
+                      + ((signs & 0x02u) ? -v0[1] : v0[1]) * (float) ((g0 >>  8) & 0xffu)
+                      + ((signs & 0x04u) ? -v0[2] : v0[2]) * (float) ((g0 >> 16) & 0xffu)
+                      + ((signs & 0x08u) ? -v0[3] : v0[3]) * (float) ( g0 >> 24         )
+                      + ((signs & 0x10u) ? -v1[0] : v1[0]) * (float) ( g1        & 0xffu)
+                      + ((signs & 0x20u) ? -v1[1] : v1[1]) * (float) ((g1 >>  8) & 0xffu)
+                      + ((signs & 0x40u) ? -v1[2] : v1[2]) * (float) ((g1 >> 16) & 0xffu)
+                      + ((signs & 0x80u) ? -v1[3] : v1[3]) * (float) ( g1 >> 24         );
             }
-            for (short l = 2; l < 4; ++l) {
-                const threadgroup uint8_t * grid = (const threadgroup uint8_t *)(svalues + (q2[l] & 511));
-                const uint8_t signs = ssigns[(q2[l] >> 9)];
-                for (short j = 0; j < 8; ++j) {
-                    sum2 += yl[8*l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
-                }
+            FOR_UNROLL (short l = 2; l < 4; ++l) {
+                const uint32_t ql = q2[l];
+                const uint64_t g = iq2xs_grid[ql & 511u];
+                const uint32_t g0 = (uint32_t) g;
+                const uint32_t g1 = (uint32_t) (g >> 32);
+                const uint32_t s7 = ql >> 9;
+                const uint32_t signs = s7 | ((popcount(s7) & 1u) << 7);
+
+                const float4 v0 = yl[2*l + 0];
+                const float4 v1 = yl[2*l + 1];
+                sum2 += ((signs & 0x01u) ? -v0[0] : v0[0]) * (float) ( g0        & 0xffu)
+                      + ((signs & 0x02u) ? -v0[1] : v0[1]) * (float) ((g0 >>  8) & 0xffu)
+                      + ((signs & 0x04u) ? -v0[2] : v0[2]) * (float) ((g0 >> 16) & 0xffu)
+                      + ((signs & 0x08u) ? -v0[3] : v0[3]) * (float) ( g0 >> 24         )
+                      + ((signs & 0x10u) ? -v1[0] : v1[0]) * (float) ( g1        & 0xffu)
+                      + ((signs & 0x20u) ? -v1[1] : v1[1]) * (float) ((g1 >>  8) & 0xffu)
+                      + ((signs & 0x40u) ? -v1[2] : v1[2]) * (float) ((g1 >> 16) & 0xffu)
+                      + ((signs & 0x80u) ? -v1[3] : v1[3]) * (float) ( g1 >> 24         );
             }
             sumf[row] += d1 * sum1 + d2 * sum2;
 
@@ -2602,22 +2614,15 @@ void kernel_mul_mv_iq2_s_f32_impl(
     device const block_iq2_s * x = (device const block_iq2_s *) (src0 + offset0);
     device const float       * y = (device const float       *) (src1 + offset1);
 
-    float yl[32];
+    float4 yl[8];
     float sumf[nr0]={0.f};
-
-    //threadgroup uint64_t * svalues = (threadgroup uint64_t *) shmem;
-    //{
-    //    int nval = 32;
-    //    int pos  = (32*sgitg + tiisg)*nval;
-    //    for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2s_grid[pos + i];
-    //    threadgroup_barrier(mem_flags::mem_threadgroup);
-    //}
 
     device const float * y4 = y + 32 * ix;
 
     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
-        for (short i = 0; i < 32; ++i) {
-            yl[i] = y4[i];
+        device const float4 * y4v = (device const float4 *) y4;
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            yl[i] = y4v[i];
         }
 
         const int ibl = ib32 / (QK_K / 32);
@@ -2632,19 +2637,40 @@ void kernel_mul_mv_iq2_s_f32_impl(
 
         for (short row = row0; row < row1; row++) {
             const float db = dh[0];
-            const float d1 = db * (0.5f + (sc[0] & 0xf));
-            const float d2 = db * (0.5f + (sc[0] >>  4));
+            const uint8_t sc0 = sc[0];
+            const float d1 = db * (0.5f + (sc0 & 0xf));
+            const float d2 = db * (0.5f + (sc0 >>  4));
+            const uint32_t qh0 = qh[0];
 
-            float2 sum = {0};
-            for (short l = 0; l < 2; ++l) {
-                //const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
-                //const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
-                constant uint8_t * grid1 = (constant uint8_t *)(iq2s_grid + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
-                constant uint8_t * grid2 = (constant uint8_t *)(iq2s_grid + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
-                for (short j = 0; j < 8; ++j) {
-                    sum[0] += yl[8*l + j +  0] * grid1[j] * select(1, -1, signs[l+0] & kmask_iq2xs[j]);
-                    sum[1] += yl[8*l + j + 16] * grid2[j] * select(1, -1, signs[l+2] & kmask_iq2xs[j]);
-                }
+            float2 sum = {0.0f, 0.0f};
+            FOR_UNROLL (short l = 0; l < 2; ++l) {
+                const uint64_t g1 = iq2s_grid[qs[l+0] | ((qh0 << (8-2*l)) & 0x300u)];
+                const uint64_t g2 = iq2s_grid[qs[l+2] | ((qh0 << (4-2*l)) & 0x300u)];
+                const uint32_t g1a = (uint32_t) g1, g1b = (uint32_t) (g1 >> 32);
+                const uint32_t g2a = (uint32_t) g2, g2b = (uint32_t) (g2 >> 32);
+                const uint32_t s1 = signs[l+0];
+                const uint32_t s2 = signs[l+2];
+
+                const float4 v0 = yl[2*l + 0], v1 = yl[2*l + 1];
+                const float4 v2 = yl[2*l + 4], v3 = yl[2*l + 5];
+
+                sum[0] += ((s1 & 0x01u) ? -v0[0] : v0[0]) * (float) ( g1a        & 0xffu)
+                        + ((s1 & 0x02u) ? -v0[1] : v0[1]) * (float) ((g1a >>  8) & 0xffu)
+                        + ((s1 & 0x04u) ? -v0[2] : v0[2]) * (float) ((g1a >> 16) & 0xffu)
+                        + ((s1 & 0x08u) ? -v0[3] : v0[3]) * (float) ( g1a >> 24         )
+                        + ((s1 & 0x10u) ? -v1[0] : v1[0]) * (float) ( g1b        & 0xffu)
+                        + ((s1 & 0x20u) ? -v1[1] : v1[1]) * (float) ((g1b >>  8) & 0xffu)
+                        + ((s1 & 0x40u) ? -v1[2] : v1[2]) * (float) ((g1b >> 16) & 0xffu)
+                        + ((s1 & 0x80u) ? -v1[3] : v1[3]) * (float) ( g1b >> 24         );
+
+                sum[1] += ((s2 & 0x01u) ? -v2[0] : v2[0]) * (float) ( g2a        & 0xffu)
+                        + ((s2 & 0x02u) ? -v2[1] : v2[1]) * (float) ((g2a >>  8) & 0xffu)
+                        + ((s2 & 0x04u) ? -v2[2] : v2[2]) * (float) ((g2a >> 16) & 0xffu)
+                        + ((s2 & 0x08u) ? -v2[3] : v2[3]) * (float) ( g2a >> 24         )
+                        + ((s2 & 0x10u) ? -v3[0] : v3[0]) * (float) ( g2b        & 0xffu)
+                        + ((s2 & 0x20u) ? -v3[1] : v3[1]) * (float) ((g2b >>  8) & 0xffu)
+                        + ((s2 & 0x40u) ? -v3[2] : v3[2]) * (float) ((g2b >> 16) & 0xffu)
+                        + ((s2 & 0x80u) ? -v3[3] : v3[3]) * (float) ( g2b >> 24         );
             }
             sumf[row] += d1 * sum[0] + d2 * sum[1];
 
@@ -3800,3 +3826,117 @@ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_ID_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
 template [[host_name("kernel_mul_mv_id_tq1_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq1_0_f32_impl  <N_R0_TQ1_0>>>;
+
+// Fast coalesced kernel for small K<=4, M<=4 F32xF32 matmuls (e.g. Hyper-Connections [3,3]x[3,N], [1,3]x[1,N], [3,1]x[3,N])
+kernel void kernel_mul_mv_small_f32_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const float * src0,
+        device const float * src1,
+        device       float * dst,
+        uint  gid  [[thread_position_in_grid]],
+        uint  ngid [[threads_per_grid]]) {
+    const uint K = (uint) args.ne00;
+    const uint M = (uint) args.ne01;
+    const uint N = (uint) args.ne11;
+
+    if (K == 3u && M == 3u) {
+        const float w00 = src0[0], w01 = src0[1], w02 = src0[2];
+        const float w10 = src0[3], w11 = src0[4], w12 = src0[5];
+        const float w20 = src0[6], w21 = src0[7], w22 = src0[8];
+        const uint N4 = N >> 2u;
+        device const float4 * s4 = (device const float4 *) src1;
+        device       float4 * d4 = (device       float4 *) dst;
+        for (uint j = gid; j < N4; j += ngid) {
+            const float4 a = s4[3u*j + 0u];
+            const float4 b = s4[3u*j + 1u];
+            const float4 c = s4[3u*j + 2u];
+            const float o00 = w00*a.x + w01*a.y + w02*a.z;
+            const float o01 = w10*a.x + w11*a.y + w12*a.z;
+            const float o02 = w20*a.x + w21*a.y + w22*a.z;
+            const float o10 = w00*a.w + w01*b.x + w02*b.y;
+            const float o11 = w10*a.w + w11*b.x + w12*b.y;
+            const float o12 = w20*a.w + w21*b.x + w22*b.y;
+            const float o20 = w00*b.z + w01*b.w + w02*c.x;
+            const float o21 = w10*b.z + w11*b.w + w12*c.x;
+            const float o22 = w20*b.z + w21*b.w + w22*c.x;
+            const float o30 = w00*c.y + w01*c.z + w02*c.w;
+            const float o31 = w10*c.y + w11*c.z + w12*c.w;
+            const float o32 = w20*c.y + w21*c.z + w22*c.w;
+            d4[3u*j + 0u] = float4(o00, o01, o02, o10);
+            d4[3u*j + 1u] = float4(o11, o12, o20, o21);
+            d4[3u*j + 2u] = float4(o22, o30, o31, o32);
+        }
+        for (uint col = (N4 << 2u) + gid; col < N; col += ngid) {
+            const float x0 = src1[3u*col + 0u];
+            const float x1 = src1[3u*col + 1u];
+            const float x2 = src1[3u*col + 2u];
+            dst[3u*col + 0u] = w00*x0 + w01*x1 + w02*x2;
+            dst[3u*col + 1u] = w10*x0 + w11*x1 + w12*x2;
+            dst[3u*col + 2u] = w20*x0 + w21*x1 + w22*x2;
+        }
+        return;
+    }
+
+    if (K == 1u && M == 3u) {
+        const float w0 = src0[0], w1 = src0[1], w2 = src0[2];
+        const uint N4 = N >> 2u;
+        device const float4 * s4 = (device const float4 *) src1;
+        device       float4 * d4 = (device       float4 *) dst;
+        for (uint j = gid; j < N4; j += ngid) {
+            const float4 u = s4[j];
+            d4[3u*j + 0u] = float4(w0*u.x, w1*u.x, w2*u.x, w0*u.y);
+            d4[3u*j + 1u] = float4(w1*u.y, w2*u.y, w0*u.z, w1*u.z);
+            d4[3u*j + 2u] = float4(w2*u.z, w0*u.w, w1*u.w, w2*u.w);
+        }
+        for (uint col = (N4 << 2u) + gid; col < N; col += ngid) {
+            const float u = src1[col];
+            dst[3u*col + 0u] = w0*u;
+            dst[3u*col + 1u] = w1*u;
+            dst[3u*col + 2u] = w2*u;
+        }
+        return;
+    }
+
+    if (K == 3u && M == 1u) {
+        const float w0 = src0[0], w1 = src0[1], w2 = src0[2];
+        const uint N4 = N >> 2u;
+        device const float4 * s4 = (device const float4 *) src1;
+        device       float4 * d4 = (device       float4 *) dst;
+        for (uint j = gid; j < N4; j += ngid) {
+            const float4 a = s4[3u*j + 0u];
+            const float4 b = s4[3u*j + 1u];
+            const float4 c = s4[3u*j + 2u];
+            d4[j] = float4(
+                w0*a.x + w1*a.y + w2*a.z,
+                w0*a.w + w1*b.x + w2*b.y,
+                w0*b.z + w1*b.w + w2*c.x,
+                w0*c.y + w1*c.z + w2*c.w
+            );
+        }
+        for (uint col = (N4 << 2u) + gid; col < N; col += ngid) {
+            dst[col] = w0*src1[3u*col + 0u] + w1*src1[3u*col + 1u] + w2*src1[3u*col + 2u];
+        }
+        return;
+    }
+
+    // General K <= 4, M <= 4
+    float w[16];
+    for (uint m = 0u; m < M; ++m) {
+        for (uint k = 0u; k < K; ++k) {
+            w[m*4u + k] = src0[m*K + k];
+        }
+    }
+    for (uint col = gid; col < N; col += ngid) {
+        float x[4];
+        for (uint k = 0u; k < K; ++k) {
+            x[k] = src1[col*K + k];
+        }
+        for (uint m = 0u; m < M; ++m) {
+            float acc = 0.0f;
+            for (uint k = 0u; k < K; ++k) {
+                acc += w[m*4u + k] * x[k];
+            }
+            dst[col*M + m] = acc;
+        }
+    }
+}

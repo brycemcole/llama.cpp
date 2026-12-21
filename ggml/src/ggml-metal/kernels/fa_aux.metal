@@ -507,6 +507,133 @@ kernel void kernel_lightning_indexer(
     const int i_batch_0 = tgpig.y*NBPTG;
     const int n_batch   = min((int) NBPTG, args.n_batch - i_batch_0);
 
+    if (NH == 4 && NHPTG == 8) {
+        // Pack 4 query tokens (2 x 8x8 MMA tiles, sharing loaded K registers mk[DK8])
+        threadgroup half4 sq4_b[NHPTG*DK4];
+        threadgroup half  * sq_b = (threadgroup half *) sq4_b;
+        threadgroup float sw_b[NHPTG];
+
+        for (short ib = 0; ib < n_batch; ib += 4) {
+            const int  ib0 = i_batch_0 + ib;
+            const bool has1 = (ib + 1) < n_batch;
+            const bool has2 = (ib + 2) < n_batch;
+            const bool has3 = (ib + 3) < n_batch;
+
+            device const char * pq0 = q + (ib0 + 0)*args.nbq2 + i_stream*args.nbq3;
+            device const char * pw0 = w + (ib0 + 0)*args.nbw1 + i_stream*args.nbw3;
+            device const char * pq1 = has1 ? (q + (ib0 + 1)*args.nbq2 + i_stream*args.nbq3) : pq0;
+            device const char * pw1 = has1 ? (w + (ib0 + 1)*args.nbw1 + i_stream*args.nbw3) : pw0;
+            device const char * pq2 = has2 ? (q + (ib0 + 2)*args.nbq2 + i_stream*args.nbq3) : pq0;
+            device const char * pw2 = has2 ? (w + (ib0 + 2)*args.nbw1 + i_stream*args.nbw3) : pw0;
+            device const char * pq3 = has3 ? (q + (ib0 + 3)*args.nbq2 + i_stream*args.nbq3) : pq0;
+            device const char * pw3 = has3 ? (w + (ib0 + 3)*args.nbw1 + i_stream*args.nbw3) : pw0;
+
+            for (short i = tiitg; i < NHPTG*DK4; i += NTG) {
+                const short ih = i/DK4;
+                const short i4 = i%DK4;
+
+                if (ih < 4) {
+                    sq4[ih*DK4 + i4]   = half4(((device const float4 *) (pq0 + ih*args.nbq1))[i4]);
+                    sq4_b[ih*DK4 + i4] = has2 ? half4(((device const float4 *) (pq2 + ih*args.nbq1))[i4]) : half4(0.0h);
+                } else {
+                    sq4[ih*DK4 + i4]   = has1 ? half4(((device const float4 *) (pq1 + (ih - 4)*args.nbq1))[i4]) : half4(0.0h);
+                    sq4_b[ih*DK4 + i4] = has3 ? half4(((device const float4 *) (pq3 + (ih - 4)*args.nbq1))[i4]) : half4(0.0h);
+                }
+            }
+
+            if (tiitg < NHPTG) {
+                if (tiitg < 4) {
+                    sw[tiitg]   = ((device const float *) pw0)[tiitg];
+                    sw_b[tiitg] = has2 ? ((device const float *) pw2)[tiitg] : 0.0f;
+                } else {
+                    sw[tiitg]   = has1 ? ((device const float *) pw1)[tiitg - 4] : 0.0f;
+                    sw_b[tiitg] = has3 ? ((device const float *) pw3)[tiitg - 4] : 0.0f;
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 mqk0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            simdgroup_float8x8 mqk1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+            if (has2) {
+                FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                    simdgroup_half8x8 mq0, mq1;
+                    simdgroup_load(mq0, sq   + 8*i, DK, 0, false);
+                    simdgroup_load(mq1, sq_b + 8*i, DK, 0, false);
+                    simdgroup_multiply_accumulate(mqk0, mq0, mk[i], mqk0);
+                    simdgroup_multiply_accumulate(mqk1, mq1, mk[i], mqk1);
+                }
+            } else {
+                FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                    simdgroup_half8x8 mq0;
+                    simdgroup_load(mq0, sq + 8*i, DK, 0, false);
+                    simdgroup_multiply_accumulate(mqk0, mq0, mk[i], mqk0);
+                }
+            }
+
+            threadgroup float * pqk = sqk + sgitg*NHPTG*NKPSG;
+
+            simdgroup_store(mqk0, pqk, NKPSG, 0, false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tiisg < NKPSG) {
+                const int ik = i_kv + tiisg;
+                if (ik < args.n_kv) {
+                    float score0 = 0.0f;
+                    FOR_UNROLL (short ih = 0; ih < 4; ++ih) {
+                        score0 += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
+                    }
+                    device const half  * pm0 = (device const half  *) (m   + (ib0 + 0)*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                    device       float * pd0 = (device       float *) (dst + (ib0 + 0)*args.nb1  + i_stream*args.nb3);
+                    pd0[ik] = score0 + (float) pm0[ik];
+
+                    if (has1) {
+                        float score1 = 0.0f;
+                        FOR_UNROLL (short ih = 4; ih < 8; ++ih) {
+                            score1 += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
+                        }
+                        device const half  * pm1 = (device const half  *) (m   + (ib0 + 1)*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                        device       float * pd1 = (device       float *) (dst + (ib0 + 1)*args.nb1  + i_stream*args.nb3);
+                        pd1[ik] = score1 + (float) pm1[ik];
+                    }
+                }
+            }
+
+            if (has2) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_store(mqk1, pqk, NKPSG, 0, false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tiisg < NKPSG) {
+                    const int ik = i_kv + tiisg;
+                    if (ik < args.n_kv) {
+                        float score2 = 0.0f;
+                        FOR_UNROLL (short ih = 0; ih < 4; ++ih) {
+                            score2 += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw_b[ih];
+                        }
+                        device const half  * pm2 = (device const half  *) (m   + (ib0 + 2)*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                        device       float * pd2 = (device       float *) (dst + (ib0 + 2)*args.nb1  + i_stream*args.nb3);
+                        pd2[ik] = score2 + (float) pm2[ik];
+
+                        if (has3) {
+                            float score3 = 0.0f;
+                            FOR_UNROLL (short ih = 4; ih < 8; ++ih) {
+                                score3 += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw_b[ih];
+                            }
+                            device const half  * pm3 = (device const half  *) (m   + (ib0 + 3)*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                            device       float * pd3 = (device       float *) (dst + (ib0 + 3)*args.nb1  + i_stream*args.nb3);
+                            pd3[ik] = score3 + (float) pm3[ik];
+                        }
+                    }
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
     for (short ib = 0; ib < n_batch; ++ib) {
         const int i_batch = i_batch_0 + ib;
 
@@ -587,3 +714,101 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+
+// Dedicated streaming decode kernel for n_batch == 1, NH == 4:
+// - 8 lanes per key (each dequantizes 16 of DK=128 elements), 4 keys/simdgroup, 4 simdgroups/TG, 8 steps = 128 keys/TG
+// - Q slice held in registers (zero threadgroup memory, zero threadgroup_barrier)
+template<
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
+kernel void kernel_lightning_indexer_dec(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short DK    = OP_LIGHTNING_INDEXER_DK;
+    constexpr short DK16  = DK/16;
+    constexpr short NSG   = 4;
+    constexpr short KPS   = 32/DK16; // 4 keys per simdgroup per step
+    constexpr short KPTG  = NSG*KPS; // 16 keys per TG per step
+    constexpr short STEPS = 8;       // 128 keys per TG
+
+    const int i_stream = tgpig.z;
+    const int ik_base  = tgpig.x*(KPTG*STEPS);
+
+    const short ik_sg = tiisg/DK16;
+    const short i16   = tiisg%DK16;
+
+    device const char  * pq = q + i_stream*args.nbq3;
+    device const float * pw = (device const float *) (w + i_stream*args.nbw3);
+
+    half4 rq0[4], rq1[4], rq2[4], rq3[4];
+    {
+        device const float4 * q0 = (device const float4 *) (pq + 0*args.nbq1) + i16*4;
+        device const float4 * q1 = (device const float4 *) (pq + 1*args.nbq1) + i16*4;
+        device const float4 * q2 = (device const float4 *) (pq + 2*args.nbq1) + i16*4;
+        device const float4 * q3 = (device const float4 *) (pq + 3*args.nbq1) + i16*4;
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            rq0[j] = half4(q0[j]);
+            rq1[j] = half4(q1[j]);
+            rq2[j] = half4(q2[j]);
+            rq3[j] = half4(q3[j]);
+        }
+    }
+    const float rw0 = pw[0];
+    const float rw1 = pw[1];
+    const float rw2 = pw[2];
+    const float rw3 = pw[3];
+
+    device const half  * pm = (device const half  *) (m   + (i_stream % args.mask_ne3)*args.nbm3);
+    device       float * pd = (device       float *) (dst + i_stream*args.nb3);
+
+    FOR_UNROLL (short st = 0; st < STEPS; ++st) {
+        const int ik = ik_base + st*KPTG + sgitg*KPS + ik_sg;
+        if (ik < args.n_kv) {
+            device const kd4x4_t * kr = (device const kd4x4_t *) (k + ik*args.nbk2 + i_stream*args.nbk3);
+            half4x4 k16;
+            deq_k(kr + i16/nl_k, i16%nl_k, k16);
+
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const float4 kf = float4(k16[j]);
+                d0 += dot(kf, float4(rq0[j]));
+                d1 += dot(kf, float4(rq1[j]));
+                d2 += dot(kf, float4(rq2[j]));
+                d3 += dot(kf, float4(rq3[j]));
+            }
+
+            d0 += simd_shuffle_xor(d0, 1); d0 += simd_shuffle_xor(d0, 2); d0 += simd_shuffle_xor(d0, 4);
+            d1 += simd_shuffle_xor(d1, 1); d1 += simd_shuffle_xor(d1, 2); d1 += simd_shuffle_xor(d1, 4);
+            d2 += simd_shuffle_xor(d2, 1); d2 += simd_shuffle_xor(d2, 2); d2 += simd_shuffle_xor(d2, 4);
+            d3 += simd_shuffle_xor(d3, 1); d3 += simd_shuffle_xor(d3, 2); d3 += simd_shuffle_xor(d3, 4);
+
+            if (i16 == 0) {
+                const float score = max(d0, 0.0f)*rw0 + max(d1, 0.0f)*rw1
+                                  + max(d2, 0.0f)*rw2 + max(d3, 0.0f)*rw3;
+                pd[ik] = score + (float) pm[ik];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_dec<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_dec_t;
+
+template [[host_name("kernel_lightning_indexer_dec_f32")]]     kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<float4x4,      1, dequantize_f32>;
+template [[host_name("kernel_lightning_indexer_dec_f16")]]     kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<half4x4,       1, dequantize_f16>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_lightning_indexer_dec_bf16")]]    kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<bfloat4x4,     1, dequantize_bf16>;
+#endif
+template [[host_name("kernel_lightning_indexer_dec_q4_0")]]    kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q4_0,    2, dequantize_q4_0>;
+template [[host_name("kernel_lightning_indexer_dec_q4_1")]]    kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q4_1,    2, dequantize_q4_1>;
+template [[host_name("kernel_lightning_indexer_dec_q5_0")]]    kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q5_0,    2, dequantize_q5_0>;
+template [[host_name("kernel_lightning_indexer_dec_q5_1")]]    kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q5_1,    2, dequantize_q5_1>;
+template [[host_name("kernel_lightning_indexer_dec_q8_0")]]    kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q8_0,    2, dequantize_q8_0>;
+template [[host_name("kernel_lightning_indexer_dec_f8_e4m3")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_f8_e4m3, 2, dequantize_f8_e4m3>;
