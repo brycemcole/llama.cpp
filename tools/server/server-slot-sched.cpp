@@ -308,7 +308,8 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     }
 
     for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
+        const bool is_shared = ckpt == prompt.checkpoints.front() || ckpt->n_tokens == prompt.n_shared;
+        if (ckpt->id_task == id_task || is_shared || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
             res.push_back(ckpt);
         }
     }
@@ -462,15 +463,18 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     return true;
 }
 
-static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best) {
-    return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
+// a small part of a long prompt is still worth it when it covers most of the new prompt, e.g. a shared system prompt
+static bool is_better_match(size_t lcp, float f_keep, float f_sim, size_t lcp_best, float f_keep_best) {
+    return (f_keep >= 0.25f || f_sim >= 0.5f) && f_keep > f_keep_best && lcp > lcp_best;
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min + min_tokens;
 
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
+    // newest first: with the same match, a later prompt is more likely to have a checkpoint at the end of the shared tokens
+    for (auto it = entries.end(); it != entries.begin(); ) {
+        --it;
         const size_t n_cur = it->tokens.size();
         if (n_cur == 0 || n_cur > n_tokens_max) {
             continue;
@@ -478,7 +482,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
         const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
-        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
+        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, float(n_prefix_cur) / tokens.size(), n_prefix_best, f_keep_min)) {
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
@@ -681,7 +685,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    // with a disk cache they are kept until update() moves them to the disk
+    if (limit_size > 0 && state_size_new > limit_size && !disk) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
@@ -784,7 +789,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+        if (is_better_match(lcp_cur, f_keep_cur, f_sim_cur, lcp, f_keep_best)) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;

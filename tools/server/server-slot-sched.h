@@ -36,11 +36,15 @@ struct server_prompt {
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
 
+    // tokens shared with another conversation, -1 if not known. a checkpoint is made and kept there
+    int32_t n_shared = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        n_shared = -1;
     }
 
     int n_tokens() const {
@@ -54,6 +58,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            n_shared,
         };
     }
 

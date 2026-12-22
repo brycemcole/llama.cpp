@@ -369,6 +369,9 @@ struct server_slot {
     // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
     int32_t n_tokens_split = -1;
 
+    // make a checkpoint after this many tokens of the prompt, -1 if not needed
+    int32_t n_tokens_ckpt = -1;
+
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
@@ -484,6 +487,7 @@ struct server_slot {
         id_task_donor  = -1;
         n_tokens_donor = 0;
         n_tokens_split = -1;
+        n_tokens_ckpt  = -1;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -2996,6 +3000,7 @@ private:
                 const bool keep =
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
+                    cur.n_tokens == slot.prompt.n_shared ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + params_base.checkpoint_min_step <= next;
 
@@ -3013,12 +3018,19 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // the oldest one and the one at the end of the shared tokens are kept, other conversations can start from them
+            auto it = std::find_if(std::next(slot.prompt.checkpoints.begin()), slot.prompt.checkpoints.end(), [&](const auto & ckpt) {
+                return ckpt->n_tokens != slot.prompt.n_shared;
+            });
+            if (it == slot.prompt.checkpoints.end()) {
+                it = slot.prompt.checkpoints.begin();
+            }
+            const auto & cur = **it;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(it);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -4611,6 +4623,15 @@ private:
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                 }
 
+                                // another conversation with the same start: if much of the start has to be processed again,
+                                // make a checkpoint where the prompts differ, so that the next one can continue from there
+                                if (n_prefix - reuse.n_past >= n_batch) {
+                                    slot.n_tokens_ckpt   = n_prefix;
+                                    slot.prompt.n_shared = n_prefix;
+                                } else if (reuse.ckpt && slot.prompt.n_shared == -1 && slot.prompt.n_tokens() - n_prefix >= n_batch) {
+                                    slot.prompt.n_shared = reuse.ckpt->n_tokens;
+                                }
+
                                 pos_next = reuse.pos_next;
                                 n_past   = reuse.n_past;
                             }
@@ -4826,6 +4847,10 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        if (do_checkpoint && slot.prompt.n_tokens() == slot.n_tokens_ckpt) {
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4867,6 +4892,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_shared_end = n_tokens_start == slot.n_tokens_ckpt;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4889,7 +4915,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !is_shared_end && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -4909,7 +4935,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || is_shared_end || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
