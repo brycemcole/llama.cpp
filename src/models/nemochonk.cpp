@@ -87,7 +87,17 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+
+    // the output matrix can be trimmed to the rows of the tokens in output_ids
+    const auto tn_output_ids = tn(LLM_TENSOR_OUTPUT_IDS, "weight");
+    const auto * ids_meta    = ml.get_tensor_meta(tn_output_ids.str().c_str());
+    const int64_t n_output   = ids_meta ? ids_meta->ne[0] : n_vocab;
+
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_output}, 0);
+    if (ids_meta) {
+        output_ids = create_tensor(tn_output_ids, {n_output}, 0);
+    }
+
     const auto nf = nextn_flags(ml);
     if (nf.trunk && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
@@ -230,7 +240,16 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    auto * logits = build_lora_mm(model.output, x);
+    if (model.output_ids) {
+        const int64_t n_vocab = model.tok_embd->ne[1];
+        const int64_t n_rows  = logits->ne[1];
+
+        auto * all = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_rows), -INFINITY);
+        all    = ggml_set_rows(ctx0, all, ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_rows), model.output_ids);
+        logits = ggml_reshape_2d(ctx0, all, n_vocab, n_rows);
+    }
+    res->t_logits = logits;
     cb(res->t_logits, "result_output", -1);
 }
 
