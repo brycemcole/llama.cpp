@@ -27,6 +27,46 @@ Notes:
 - `q8_0` KV @ `d262144` measured `pp512 = 280.02 t/s`, `pp2048 = 328.01 t/s`, `tg64 = 33.36 t/s`.
 - Cool-clock `f8_e4m3` runs avoid macOS `powermode 0` GPU downclocking after ~60s of continuous prefill.
 
+## Second Round: Real Code Context at ~124k (`llama-server`)
+
+A 126,976 token context of real source code is restored from a saved state, then the server reads 2,048 new tokens and writes a reply. All configurations ran one after the other in 2 rounds with 2 runs each on an idle machine. The table shows the mean, the range is in brackets. These numbers are not comparable with the `llama-bench` table above, which uses synthetic tokens.
+
+| Configuration | Prefill (t/s) | Decode (t/s) |
+| --- | ---: | ---: |
+| Before (`e07c4e0`), original model, `-ub 512` | 184.7 (183.8-185.6) | 31.3 (30.9-31.7) |
+| After, original model, `-ub 512` | 393.1 (386.5-398.3) | 43.9 (43.6-44.1) |
+| After, trimmed model, `-ub 512` | 425.7 (418.2-437.3) | 50.3 (49.9-50.6) |
+| After, trimmed model, `-ub 2048` | **466.8** (457.2-479.5) | **49.8** (49.2-50.1) |
+
+What changed:
+
+- Flash attention gets the list of the cells that the `top_k` mask keeps, so the sparse layers read 2,048 cells and not the full context.
+- `Q5_K` and `Q6_K` matvec unpack 4 weights at a time. The `IQ2_XXS`, `IQ2_XS`, `IQ2_S` and `IQ1_S` matvec kernels share one implementation, and short rows no longer leave SIMD lanes idle.
+- `tanh`, `relu` and `sqr` run as one fused op.
+- `llama-server` makes a context checkpoint where two prompts start to differ. A new agent session can then reuse the instructions and tools of an earlier one: the start of a third session went from 15.3 s to 6.5 s (one measurement).
+
+Perplexity on C++ source, before and after with the original model: `1.7949` and `1.7935` (`-c 8192 -ub 512`), `2.1207` and `2.1194` (`-c 1024 -ub 1`).
+
+### Trimmed Model
+
+The trimmed GGUF (26.07 GB, was 26.76 GB) differs from the original in these points:
+
+- `output.weight` keeps 128,490 of 262,144 tokens, mostly other scripts are gone. `output_ids.weight` holds the token ids. The model can still read all tokens.
+- 8 of 512 experts are used for each token, the original uses 10.
+- The expert gate is stored as `F16`, not `F32`.
+- Dense tensors are requantized with an importance matrix from code, chat and agent sessions: shared FFN, attention `q`, `v` and output head `Q5_K` -> `Q4_K`, attention gate and output `Q6_K` -> `Q5_K`, latent projections `Q8_0` -> `Q6_K`.
+
+This has a small cost. On held-out text (16 chunks of 2,048 tokens), the 8 experts and the requantized tensors together change the perplexity from `2.1003` to `2.1218`, the mean KL divergence is `0.025`, and the top token is the same for 95.5% of the positions. The smaller output matrix was checked on its own: `2.2564` and `2.2553` on 4 chunks.
+
+24 coding tasks in Codex with hidden tests (12 bug fixes and features in a small project, 12 exercises):
+
+| Model | Passed in each round |
+| --- | --- |
+| Original | 24, 24 |
+| Trimmed | 23, 23, 24 |
+
+The two failed tasks were different ones and both passed in the other rounds. In one of them the model used up the limit of 8,192 tokens for a reply while it was still thinking. The last round of the trimmed model ran with `--reasoning-budget 1000`. The set is small, so a drop of a few percent cannot be ruled out.
+
 ## Per-Op GPU Profile (`d262144`, `pp512` / `tg1`)
 
 | Op | Before | After | Change |
@@ -102,6 +142,9 @@ On a live 19,626-token `/v1/chat/completions` request (`-c 262144`, `ProcessType
 
 ## Tested & Rejected
 
+- **Fewer experts in the file**: keeping 448 or 384 of 512 experts saves 2.9 or 5.8 GB, but prefill gains only 1-3% and decode does not change.
+- **7 experts for each token**: the KL divergence is almost 2 times that of 8 experts.
+- **Shorter thinking**: a bias on the end-of-thinking token, a bias against words like "Could" and "Wait", and an instruction to be brief did not save tokens reliably, or they caused guesses and failed tasks. `--reasoning-budget 1000` stops very long thoughts (longest one 19.8k -> 5.4k characters), but the total number of tokens stays the same.
 - **`use_sparse = true` (`n_kv_max = top_k->ne[0]`) in `llama-graph.cpp`**: Made Metal `FLASH_ATTN_EXT` 2× slower on prefill (forces Q=1 `fa_vec` instead of 8×8 MMA) and 3.5× slower on decode (single-TG `mask_compress` over 262k entries).
 - **Mismatched KV types (`-ctk f16 -ctv f8_e4m3`)**: Collapsed decode to `6–7 t/s`. Keep `-ctk` and `-ctv` matched.
 - **Enabling `rs_replay` unconditionally for n-gram speculative decoding**: Added ~9% prefill overhead and extra graph reallocs on misses. Without `rs_replay`, `--spec-type ngram-mod` still accelerates verbatim reuse (`64–99 t/s`), so it is left opt-in rather than enabled by default.
