@@ -52,16 +52,19 @@ typedef struct {
 
 template <typename type4x4>
 void dequantize_f8_e4m3(device const block_f8_e4m3 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q = xb->qs + 16*il;
+    device const packed_uchar4 * q = (device const packed_uchar4 *) (xb->qs + 16*il);
 
     half4x4 reg_h;
 
-    for (int i = 0; i < 4; ++i) {
-        reg_h[i] = half4(
-            f8_e4m3_to_fp16(q[4*i + 0]),
-            f8_e4m3_to_fp16(q[4*i + 1]),
-            f8_e4m3_to_fp16(q[4*i + 2]),
-            f8_e4m3_to_fp16(q[4*i + 3]));
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        const ushort4 x = ushort4(uchar4(q[i]));
+        const ushort4 u = x & 0x7f;
+
+        // rebias the exponent from 7 to 15, subnormal inputs become normal half values
+        const half4 n = as_type<half4>(ushort4((u << 7) + 0x2000));
+        const half4 d = half4(u)*0x1p-9h;
+
+        reg_h[i] = as_type<half4>(as_type<ushort4>(select(n, d, u < 8)) | ((x & 0x80) << 8));
     }
 
     reg = (type4x4) reg_h;

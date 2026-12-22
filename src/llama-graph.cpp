@@ -3365,7 +3365,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * top_k) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3420,6 +3421,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
+        ggml_flash_attn_ext_set_top_k(cur, top_k);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -3718,6 +3720,9 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * kv_rows = inp->self_attn_mask.rows;
 
+    // the cells kept by the mask, only for a single stream
+    ggml_tensor * mask_top_k = nullptr;
+
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
 
@@ -3745,6 +3750,9 @@ ggml_tensor * llm_graph_context::build_attn(
                 ggml_build_forward_expand(gf, mask);
             } else {
                 mask = build_top_k_mask(mask, top_k, il);
+                if (k->ne[3] == 1) {
+                    mask_top_k = ggml_reshape_2d(ctx0, top_k, n_top, n_tokens);
+                }
             }
         }
 
@@ -3760,7 +3768,7 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), mask_top_k);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

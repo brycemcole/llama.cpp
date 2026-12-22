@@ -432,6 +432,267 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 #undef DV
 }
 
+constant int32_t FC_flash_attn_ext_top_k_nwg [[function_constant(FC_FLASH_ATTN_EXT_TOP_K + 0)]];
+
+// attention over the listed cells of one query token, for a single K/V head that is shared by NH query heads
+// - each gathered K/V tile serves all query heads
+// - the cells of a token are split between NWG threadgroups. for NWG > 1 the result goes to kernel_flash_attn_ext_vec_reduce
+template<
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &),
+    short DK,
+    short DV,
+    short NH>
+kernel void kernel_flash_attn_ext_top_k(
+        constant ggml_metal_kargs_flash_attn_ext_top_k & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * top_k,
+        device       char * dst,
+        threadgroup  half * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+#define NWG (FC_flash_attn_ext_top_k_nwg)
+    constexpr short C    = OP_FLASH_ATTN_EXT_TOP_K_NCPTG;
+    constexpr short NSG  = OP_FLASH_ATTN_EXT_TOP_K_NSG;
+    constexpr short NW   = N_SIMDWIDTH;
+    constexpr short NHT  = NH/8;
+    constexpr short NHSG = NH/NSG;
+    constexpr short DK4  = DK/4;
+    constexpr short DK16 = DK/16;
+    constexpr short DV4  = DV/4;
+    constexpr short NVT  = DV/NSG/8;  // V tiles per simdgroup
+    constexpr short NV4  = DV/NSG/4;
+    constexpr short NV16 = DV/NSG/16;
+
+    static_assert(DK % 64 == 0 && DV == 64*NSG, "unsupported head size");
+    static_assert(NH % 8 == 0 && NH % NSG == 0, "unsupported number of heads");
+    static_assert(C == 2*NW, "each lane handles 2 cells");
+
+    const int it  = tgpig.x;
+    const int iwg = tgpig.y;
+
+    q += it*args.nb01;
+
+    device const half    * pm  = (device const half    *) (mask  + it*args.nb31);
+    device const int32_t * idx = (device const int32_t *) (top_k + it*args.nbk1);
+
+    threadgroup half    * sq    = shmem;                                    // [DK, NH]
+    threadgroup half4   * sq4   = (threadgroup half4   *) sq;
+    threadgroup float   * ss    = (threadgroup float   *) (sq + NH*DK);     // [C, NH]
+    threadgroup float2  * ss2   = (threadgroup float2  *) ss;
+    threadgroup float   * sr    = ss + NH*C;                                // [2, NH]
+    threadgroup half    * st    = (threadgroup half    *) (sr + 2*NH) + sgitg*(8*64); // [64, 8] per simdgroup
+    threadgroup half4x4 * st4x4 = (threadgroup half4x4 *) st;
+
+    const short tx = tiisg%4;
+    const short ty = tiisg/4;
+
+    FOR_UNROLL (short jj = 0; jj < NHSG; ++jj) {
+        const short j = jj*NSG + sgitg;
+
+        device const float4 * q4 = (device const float4 *) (q + j*args.nb02);
+
+        for (short i = tiisg; i < DK4; i += NW) {
+            sq4[j*DK4 + i] = half4(q4[i]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float S[NHSG] = { [0 ... NHSG-1] = 0.0f };
+    float M[NHSG] = { [0 ... NHSG-1] = -FLT_MAX/2 };
+
+    simdgroup_float8x8 lo[NHT*NVT];
+
+    FOR_UNROLL (short i = 0; i < NHT*NVT; ++i) {
+        lo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    for (int ic = iwg*C; ic < args.n_top; ic += NWG*C) {
+        // Q*K^T
+        FOR_UNROLL (short cc = sgitg; cc < C/8; cc += NSG) {
+            device const kd4x4_t * pk = (device const kd4x4_t *) (k + idx[ic + 8*cc + ty]*args.nb11);
+
+            simdgroup_float8x8 mqk[NHT];
+
+            FOR_UNROLL (short h = 0; h < NHT; ++h) {
+                mqk[h] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            for (short ii = 0; ii < DK16; ii += 4) {
+                half4x4 tmp;
+                deq_k(pk + (ii + tx)/nl_k, (ii + tx)%nl_k, tmp);
+                st4x4[4*ty + tx] = tmp;
+
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                FOR_UNROLL (short i = 0; i < 8; ++i) {
+                    simdgroup_half8x8 mk;
+                    simdgroup_load(mk, st + 8*i, 64, 0, true);
+
+                    FOR_UNROLL (short h = 0; h < NHT; ++h) {
+                        simdgroup_half8x8 mq;
+                        simdgroup_load(mq, sq + h*(8*DK) + 16*ii + 8*i, DK);
+                        simdgroup_multiply_accumulate(mqk[h], mq, mk, mqk[h]);
+                    }
+                }
+
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            FOR_UNROLL (short h = 0; h < NHT; ++h) {
+                simdgroup_store(mqk[h], ss + h*(8*C) + 8*cc, C, 0, false);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // softmax relative to a reference M that moves only when the exponent can become too large
+        {
+            const float2 m2 = float2(max(half2(pm[idx[ic + 2*tiisg + 0]], pm[idx[ic + 2*tiisg + 1]]), -MAXHALF));
+
+            FOR_UNROLL (short jj = 0; jj < NHSG; ++jj) {
+                const short j = jj*NSG + sgitg;
+
+                const float2 s2 = ss2[j*(C/2) + tiisg]*args.scale + m2;
+                const float  mc = simd_max(max(s2[0], s2[1]));
+
+                float ms = 1.0f;
+                if (mc > M[jj] + 32.0f) {
+                    ms    = exp(M[jj] - mc);
+                    M[jj] = mc;
+                }
+
+                const float2 w2 = exp(s2 - M[jj]);
+
+                S[jj] = S[jj]*ms + simd_sum(w2[0] + w2[1]);
+
+                ss2[j*(C/2) + tiisg] = w2;
+
+                if (tiisg == 0) {
+                    sr[j] = ms;
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_any(tiisg < NH && sr[tiisg % NH] != 1.0f)) {
+            threadgroup float2 * sd2 = (threadgroup float2 *) st;
+
+            FOR_UNROLL (short h = 0; h < NHT; ++h) {
+                // diagonal matrix, 2 elements per lane
+                const short r = tiisg/4;
+                const short c = 2*(tiisg%4);
+
+                sd2[tiisg] = float2(c == r ? sr[8*h + r] : 0.0f, c + 1 == r ? sr[8*h + r] : 0.0f);
+
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 md;
+                simdgroup_load(md, (threadgroup float *) st, 8);
+
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                FOR_UNROLL (short i = 0; i < NVT; ++i) {
+                    lo[h*NVT + i] = md*lo[h*NVT + i];
+                }
+            }
+        }
+
+        // O = O + softmax(Q*K^T)*V
+        for (short cc = 0; cc < C/8; ++cc) {
+            device const kd4x4_t * pv = (device const kd4x4_t *) (v + idx[ic + 8*cc + ty]*args.nb21);
+
+            const short i16 = sgitg*NV16 + tx;
+
+            half4x4 tmp;
+            deq_k(pv + i16/nl_k, i16%nl_k, tmp);
+            st4x4[4*ty + tx] = tmp;
+
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 vs[NHT];
+
+            FOR_UNROLL (short h = 0; h < NHT; ++h) {
+                simdgroup_load(vs[h], ss + h*(8*C) + 8*cc, C);
+            }
+
+            FOR_UNROLL (short i = 0; i < NVT; ++i) {
+                simdgroup_half8x8 mv;
+                simdgroup_load(mv, st + 8*i, 64);
+
+                FOR_UNROLL (short h = 0; h < NHT; ++h) {
+                    simdgroup_multiply_accumulate(lo[h*NVT + i], vs[h], mv, lo[h*NVT + i]);
+                }
+            }
+
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    FOR_UNROLL (short jj = 0; jj < NHSG; ++jj) {
+        if (tiisg == 0) {
+            sr[2*(jj*NSG + sgitg) + 0] = S[jj];
+            sr[2*(jj*NSG + sgitg) + 1] = M[jj];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the queries are not needed anymore, use their memory to write the result
+    threadgroup float  * so  = (threadgroup float  *) shmem + sgitg*(8*8*NVT);
+    threadgroup float4 * so4 = (threadgroup float4 *) so;
+
+    device float4 * dst4 = (device float4 *) dst;
+
+    FOR_UNROLL (short h = 0; h < NHT; ++h) {
+        FOR_UNROLL (short i = 0; i < NVT; ++i) {
+            simdgroup_store(lo[h*NVT + i], so + 8*i, 8*NVT, 0, false);
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (short i = tiisg; i < 8*NV4; i += NW) {
+            const short j  = 8*h + i/NV4;
+            const short i4 = sgitg*NV4 + i%NV4;
+
+            const uint64_t row = (uint64_t) it*NH + j;
+
+            if (NWG == 1) {
+                const float s = sr[2*j];
+
+                dst4[row*DV4 + i4] = so4[i]*(s == 0.0f ? 0.0f : 1.0f/s);
+            } else {
+                dst4[(row*DV4 + i4)*NWG + iwg] = so4[i];
+            }
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (NWG > 1 && sgitg == 0 && tiisg < NH) {
+        device float2 * dst2 = (device float2 *) (dst4 + (uint64_t) args.nrows*DV4*NWG);
+
+        dst2[((uint64_t) it*NH + tiisg)*NWG + iwg] = float2(sr[2*tiisg + 0], sr[2*tiisg + 1]);
+    }
+#undef NWG
+}
+
+typedef decltype(kernel_flash_attn_ext_top_k<half4x4, 1, dequantize_f16, 256, 256, 16>) kernel_flash_attn_ext_top_k_t;
+
+template [[host_name("kernel_flash_attn_ext_top_k_f16_dk256_dv256_nh16")]]     kernel kernel_flash_attn_ext_top_k_t kernel_flash_attn_ext_top_k<half4x4,       1, dequantize_f16,     256, 256, 16>;
+template [[host_name("kernel_flash_attn_ext_top_k_f8_e4m3_dk256_dv256_nh16")]] kernel kernel_flash_attn_ext_top_k_t kernel_flash_attn_ext_top_k<block_f8_e4m3, 2, dequantize_f8_e4m3, 256, 256, 16>;
+template [[host_name("kernel_flash_attn_ext_top_k_q8_0_dk256_dv256_nh16")]]    kernel kernel_flash_attn_ext_top_k_t kernel_flash_attn_ext_top_k<block_q8_0,    2, dequantize_q8_0,    256, 256, 16>;
+template [[host_name("kernel_flash_attn_ext_top_k_q4_0_dk256_dv256_nh16")]]    kernel kernel_flash_attn_ext_top_k_t kernel_flash_attn_ext_top_k<block_q4_0,    2, dequantize_q4_0,    256, 256, 16>;
+
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
 
 template<

@@ -66,7 +66,7 @@
 #define N_R0_Q4_K 2
 #define N_SG_Q4_K 2
 
-#define N_R0_Q5_K 1
+#define N_R0_Q5_K 2
 #define N_SG_Q5_K 2
 
 #define N_R0_Q6_K 2
@@ -145,6 +145,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_FLASH_ATTN_EXT_TOP_K        2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -157,6 +158,9 @@
 
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
+
+#define OP_FLASH_ATTN_EXT_TOP_K_NCPTG 64
+#define OP_FLASH_ATTN_EXT_TOP_K_NSG   4
 
 #define OP_LIGHTNING_INDEXER_DK    128
 #define OP_LIGHTNING_INDEXER_NHPTG   8
@@ -173,6 +177,7 @@
 #define OP_UNARY_NUM_COS        16
 #define OP_UNARY_NUM_LOG        17
 #define OP_UNARY_NUM_LEAKY_RELU 18
+#define OP_UNARY_NUM_TANH_RELU_SQR 19
 
 #define OP_UNARY_NUM_TANH        100
 #define OP_UNARY_NUM_RELU        101
@@ -546,6 +551,18 @@ typedef struct {
 typedef struct {
     int32_t  nrows;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
+
+typedef struct {
+    int32_t  n_top;
+    int32_t  nrows;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb21;
+    uint64_t nb31;
+    uint64_t nbk1;
+    float    scale;
+} ggml_metal_kargs_flash_attn_ext_top_k;
 
 typedef struct {
     int32_t  ne00;

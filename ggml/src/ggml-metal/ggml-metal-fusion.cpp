@@ -218,6 +218,40 @@ static bool ggml_metal_fusion_check_ssm_conv_silu(
     return true;
 }
 
+// SCALE + UNARY (tanh) + SCALE + UNARY (relu) + SQR: soft-clamped squared ReLU
+static bool ggml_metal_fusion_check_tanh_relu_sqr(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    if (ggml_get_unary_op(nodes[1]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(nodes[3]) != GGML_UNARY_OP_RELU) {
+        return false;
+    }
+
+    if (ggml_get_op_params_f32(nodes[0], 1) != 0.0f || ggml_get_op_params_f32(nodes[2], 1) != 0.0f) {
+        return false;
+    }
+
+    if (nodes[0]->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(nodes[0]->src[0])) {
+        return false;
+    }
+
+    for (int j = 0; j < (int) fusion->ops.size(); j++) {
+        if (nodes[j]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(nodes[j])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 static bool ggml_metal_fusion_check_add_chain(
         const ggml_metal_fusion       * fusion,
@@ -864,6 +898,8 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
 
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 
+static const std::vector<ggml_op> ops_tanh_relu_sqr = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
 };
@@ -943,6 +979,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_TANH_RELU_SQR, ops_tanh_relu_sqr, {}, false, ggml_metal_fusion_check_tanh_relu_sqr },
 };
 
 // ---- alloc deps -----------------------------------------------------------

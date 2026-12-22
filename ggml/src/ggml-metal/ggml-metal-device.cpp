@@ -258,7 +258,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op, bool use_tanh_relu_sqr) {
     char base[256];
     char name[256];
 
@@ -302,6 +302,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
             } break;
         default: GGML_ABORT("fatal error");
     };
+
+    if (use_tanh_relu_sqr) {
+        op_num = OP_UNARY_NUM_TANH_RELU_SQR;
+    }
 
     const char * t0_str = ggml_type_name(op->src[0]->type);
     const char * t_str  = ggml_type_name(op->type);
@@ -1217,11 +1221,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+                if (ne11 == 2) {
+                    suffix = "_c2";
+                    nr1 = 2;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
+                if (ne11 == 2) {
+                    suffix = "_c2";
+                    nr1 = 2;
+                }
             } break;
         case GGML_TYPE_IQ2_XXS:
             {
@@ -1229,7 +1241,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_IQ2_XXS;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ2_XXS_SPLIT;
                     split = true;
                 }
@@ -1240,7 +1252,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_IQ2_XS;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ2_XS_SPLIT;
                     split = true;
                 }
@@ -1276,7 +1288,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_IQ2_S;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ2_S_SPLIT;
                     split = true;
                 }
@@ -1287,7 +1299,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_IQ1_S;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ1_S_SPLIT;
                     split = true;
                 }
@@ -1563,7 +1575,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_IQ2_XXS;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ2_XXS_SPLIT;
                     split = true;
                 }
@@ -1574,7 +1586,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_IQ2_XS;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ2_XS_SPLIT;
                     split = true;
                 }
@@ -1610,7 +1622,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_IQ2_S;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ2_S_SPLIT;
                     split = true;
                 }
@@ -1621,7 +1633,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_IQ1_S;
 
                 const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
+                if (nb32 < 32 && (32 % nb32 == 0 || nb32 == 24)) {
                     nr0 = N_R0_IQ1_S_SPLIT;
                     split = true;
                 }
@@ -2252,6 +2264,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);
         ggml_metal_cv_set_int32(cv, nsg,  FC_FLASH_ATTN_EXT_VEC + 22);
         ggml_metal_cv_set_int32(cv, nwg,  FC_FLASH_ATTN_EXT_VEC + 23);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_top_k(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        int32_t nwg) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_flash_attn_ext_top_k_%s_dk%d_dv%d_nh%d",
+            ggml_type_name(op->src[1]->type),
+            (int) op->src[1]->ne[0],
+            (int) op->src[2]->ne[0],
+            (int) op->src[0]->ne[2]);
+    snprintf(name, 256, "%s_nwg=%d", base, nwg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int32(cv, nwg, FC_FLASH_ATTN_EXT_TOP_K + 0);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

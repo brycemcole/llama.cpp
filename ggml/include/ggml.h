@@ -2330,6 +2330,12 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Optional list of the cells that the mask keeps for each query: I32 [n_top_k, n_batch].
+    // This is a hint, a backend can ignore it. The mask must be -INF for all cells that are not in the list.
+    GGML_API void ggml_flash_attn_ext_set_top_k(
+            struct ggml_tensor * a,
+            struct ggml_tensor * top_k);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
