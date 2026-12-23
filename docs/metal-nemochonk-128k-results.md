@@ -84,8 +84,22 @@ Effect of the cut alone, on the original model with the experts switched off (6 
 
 The first chunk is broken text, made of short sessions that were cut in the middle of words. It was left out only after the results were known, so both numbers are shown.
 
-The same 24 coding tasks: 24 of 24 passed on the M3 Max. A second round on another machine (CUDA, a T4 GPU) is at 17 of 17, with 7 tasks not run yet. One task needed the full time limit of 20 minutes and more than 20,900 tokens (7,400-12,700 with the other models), its code was correct.
+A larger cut with the same ranking keeps 8,960 experts (37.5% removed). Results of the real files on the M3 Max:
 
+| | Trimmed | 25% removed | 37.5% removed |
+| --- | ---: | ---: | ---: |
+| File size | 26.07 GB | **20.27 GB** | 17.34 GB |
+| Wired memory (`-c 262144 -ub 512`, after a 19k token prompt) | 28.0 GB | **22.3 GB** | 19.3 GB |
+| Perplexity on held-out text (16 chunks of 2,048 tokens) | 2.118 | 2.132 | 2.182 |
+| Coding tasks passed in each round (of 24) | 23, 23, 24 | **24, 24** | 23 |
+| Prefill / decode at 124k (6 runs) | 426 / 50.3 t/s | 445 / 51.8 t/s | 451 / 51.5 t/s |
+| Prefill / decode of a 19k token prompt (3 runs in different orders) | 339 / 39.9 t/s | 369 / 43.6 t/s | 387 / 43.6 t/s |
+
+- The gain is memory. The speed differences are a few percent up to about 14%, not much more than the differences between runs of the same model (311-364 t/s prefill for the trimmed one).
+- In the second round of the 25% version, 18 tasks ran on a T4 GPU (CUDA) until the connection was lost, the other 6 on the M3 Max.
+- One task of the 25% version needed the full time limit of 20 minutes and more than 20,900 tokens, its code was correct (7,400-12,700 tokens in all other rounds).
+- The failed task of the 37.5% version used up the limit of 8,192 tokens for a reply while the model was still thinking. The trimmed model failed the same task in one round.
+- The 25% version is the better trade: the larger cut saves another 2.9 GB, but the perplexity rises by 3.0% and not 0.7%. As above, 24 tasks cannot rule out a drop of a few percent.
 
 ## Per-Op GPU Profile (`d262144`, `pp512` / `tg1`)
 
@@ -162,7 +176,7 @@ On a live 19,626-token `/v1/chat/completions` request (`-c 262144`, `ProcessType
 
 ## Tested & Rejected
 
-- **Fewer experts for speed**: keeping 448 or 384 of 512 experts in each layer saves 2.9 or 5.8 GB, but prefill gains only 1-3% and decode does not change. It is only useful to save memory.
+- **Fewer experts for speed**: keeping 448 or 384 of 512 experts in each layer saves 2.9 or 5.8 GB, but prefill gains only 1-3% and decode does not change. It is useful to save memory, see above.
 - **7 experts for each token**: the KL divergence is almost 2 times that of 8 experts.
 - **Shorter thinking**: a bias on the end-of-thinking token, a bias against words like "Could" and "Wait", and an instruction to be brief did not save tokens reliably, or they caused guesses and failed tasks. `--reasoning-budget 1000` stops very long thoughts (longest one 19.8k -> 5.4k characters), but the total number of tokens stays the same.
 - **Steering vectors for shorter thinking**: the best of 8 settings saved 32% of the thinking in a first scan, but only 8% of the tokens in a second test on 12 prompts. Another one wrote more tokens and passed fewer tasks.
