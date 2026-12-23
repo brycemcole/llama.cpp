@@ -67,6 +67,26 @@ This has a small cost. On held-out text (16 chunks of 2,048 tokens), the 8 exper
 
 The two failed tasks were different ones and both passed in the other rounds. In one of them the model used up the limit of 8,192 tokens for a reply while it was still thinking. The last round of the trimmed model ran with `--reasoning-budget 1000`. The set is small, so a drop of a few percent cannot be ruled out.
 
+### Smaller Model: 25% of the Experts Removed
+
+The experts are 89% of the trimmed file, so only fewer experts make the model much smaller. This version keeps 10,752 of 14,336 experts and is 20.27 GB (trimmed: 26.07 GB, original: 26.76 GB).
+
+- The experts are ranked over all layers together, so each layer keeps a different number: the first layers lose almost nothing, some later ones up to 41%. The score is the router weight times the size of the expert's output, as a share of the total for each token ([REAP](https://arxiv.org/abs/2510.13999v1) uses a similar one). It is the average over agent sessions, code and chat.
+- The loader reads the number of experts of each layer from the shape of `ffn_gate_inp`. The kept experts are exact copies.
+
+Effect of the cut alone, on the original model with the experts switched off (6 chunks of 8,192 tokens from agent sessions that were not used for the ranking):
+
+| Cut | Smaller by | KL divergence | Different top token | Without the first chunk |
+| --- | ---: | ---: | ---: | ---: |
+| 25%, ranked over all layers | 5.8 GB | 0.054 | 3.4% | 0.006 / 1.5% |
+| 25%, the same number in each layer | 5.8 GB | 0.216 | 5.9% | 0.020 / 2.9% |
+| 50%, ranked over all layers | 11.6 GB | 0.199 | 7.2% | 0.044 / 4.4% |
+
+The first chunk is broken text, made of short sessions that were cut in the middle of words. It was left out only after the results were known, so both numbers are shown.
+
+The same 24 coding tasks: 24 of 24 passed on the M3 Max. A second round on another machine (CUDA, a T4 GPU) is at 17 of 17, with 7 tasks not run yet. One task needed the full time limit of 20 minutes and more than 20,900 tokens (7,400-12,700 with the other models), its code was correct.
+
+
 ## Per-Op GPU Profile (`d262144`, `pp512` / `tg1`)
 
 | Op | Before | After | Change |
@@ -142,9 +162,11 @@ On a live 19,626-token `/v1/chat/completions` request (`-c 262144`, `ProcessType
 
 ## Tested & Rejected
 
-- **Fewer experts in the file**: keeping 448 or 384 of 512 experts saves 2.9 or 5.8 GB, but prefill gains only 1-3% and decode does not change.
+- **Fewer experts for speed**: keeping 448 or 384 of 512 experts in each layer saves 2.9 or 5.8 GB, but prefill gains only 1-3% and decode does not change. It is only useful to save memory.
 - **7 experts for each token**: the KL divergence is almost 2 times that of 8 experts.
 - **Shorter thinking**: a bias on the end-of-thinking token, a bias against words like "Could" and "Wait", and an instruction to be brief did not save tokens reliably, or they caused guesses and failed tasks. `--reasoning-budget 1000` stops very long thoughts (longest one 19.8k -> 5.4k characters), but the total number of tokens stays the same.
+- **Steering vectors for shorter thinking**: the best of 8 settings saved 32% of the thinking in a first scan, but only 8% of the tokens in a second test on 12 prompts. Another one wrote more tokens and passed fewer tasks.
+- **`-ub 2048` on the live server**: needs 2.8 GB more wired memory than `-ub 512`, too much next to other apps on 36 GB.
 - **`use_sparse = true` (`n_kv_max = top_k->ne[0]`) in `llama-graph.cpp`**: Made Metal `FLASH_ATTN_EXT` 2× slower on prefill (forces Q=1 `fa_vec` instead of 8×8 MMA) and 3.5× slower on decode (single-TG `mask_compress` over 262k entries).
 - **Mismatched KV types (`-ctk f16 -ctv f8_e4m3`)**: Collapsed decode to `6–7 t/s`. Keep `-ctk` and `-ctv` matched.
 - **Enabling `rs_replay` unconditionally for n-gram speculative decoding**: Added ~9% prefill overhead and extra graph reallocs on misses. Without `rs_replay`, `--spec-type ngram-mod` still accelerates verbatim reuse (`64–99 t/s`), so it is left opt-in rather than enabled by default.
