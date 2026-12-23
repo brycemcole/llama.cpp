@@ -71,7 +71,7 @@ The two failed tasks were different ones and both passed in the other rounds. In
 
 The experts are 89% of the trimmed file, so only fewer experts make the model much smaller. This version keeps 10,752 of 14,336 experts and is 20.27 GB (trimmed: 26.07 GB, original: 26.76 GB).
 
-- The experts are ranked over all layers together, so each layer keeps a different number: the first layers lose almost nothing, some later ones up to 41%. The score is the router weight times the size of the expert's output, as a share of the total for each token ([REAP](https://arxiv.org/abs/2510.13999v1) uses a similar one). It is the average over agent sessions, code and chat.
+- The experts are ranked over all layers together, so each layer keeps a different number: the first layers lose almost nothing, some later ones up to 45%. The score is the router weight times the size of the expert's output, as a share of the total for each token ([REAP](https://arxiv.org/abs/2510.13999v1) uses a similar one). It is the average over agent sessions, code and chat.
 - The loader reads the number of experts of each layer from the shape of `ffn_gate_inp`. The kept experts are exact copies.
 
 Effect of the cut alone, on the original model with the experts switched off (6 chunks of 8,192 tokens from agent sessions that were not used for the ranking):
